@@ -974,17 +974,38 @@ int power_supply_batinfo_ocv2cap(struct power_supply_battery_info *info,
 }
 EXPORT_SYMBOL_GPL(power_supply_batinfo_ocv2cap);
 
+static int bts_offset = -50; /* deci-C */
+module_param(bts_offset, int, 0644);
+
+static void bts_fixup(struct power_supply *psy, union power_supply_propval *val)
+{
+	struct thermal_zone_device *tz;
+	int mc;
+
+	if (strcmp(psy->desc->name, "bms") && strcmp(psy->desc->name, "battery"))
+		return;
+	tz = thermal_zone_get_zone_by_name("quiet-therm-usr");
+	if (IS_ERR(tz) || thermal_zone_get_temp(tz, &mc))
+		return;
+	val->intval = mc / 100 + bts_offset;
+}
+
 int power_supply_get_property(struct power_supply *psy,
 			    enum power_supply_property psp,
 			    union power_supply_propval *val)
 {
+	int ret;
+
 	if (atomic_read(&psy->use_cnt) <= 0) {
 		if (!psy->initialized)
 			return -EAGAIN;
 		return -ENODEV;
 	}
 
-	return psy->desc->get_property(psy, psp, val);
+	ret = psy->desc->get_property(psy, psp, val);
+	if (!ret && psp == POWER_SUPPLY_PROP_TEMP)
+		bts_fixup(psy, val);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(power_supply_get_property);
 
