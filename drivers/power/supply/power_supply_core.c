@@ -975,21 +975,20 @@ int power_supply_batinfo_ocv2cap(struct power_supply_battery_info *info,
 EXPORT_SYMBOL_GPL(power_supply_batinfo_ocv2cap);
 
 /*
- * topaz: battery NTC is dead.
- * temp  : derived from the board skin NTC (quiet-therm-usr).
- * speed : whenever the thermal daemon asks for any charge thermal_level,
- *         the level is picked here from temperature instead.
- *         No request (daemon disabled, distherm) means no limit.
+ * topaz: battery NTC is dead and this unit drops out above ~5A.
+ * temp  : derived from the board NTC (quiet-therm-usr).
+ * speed : never faster than bts_min. When the thermal daemon asks for a
+ *         limit, the level comes from temperature instead of the daemon.
  */
-static int bts_trim;		/* deci-C, positive = throttle earlier */
+static int bts_min = 2;		/* topaz level 2 = 5A */
+module_param(bts_min, int, 0644);
+static int bts_trim;		/* deci-C, positive = reads hotter */
 module_param(bts_trim, int, 0644);
-static bool bts_smart = true;
-module_param(bts_smart, bool, 0644);
 
 static DEFINE_MUTEX(bts_lock);
 static int bts_req;		/* level asked by userspace */
 static int bts_set;		/* level applied by us */
-static int bts_cap;		/* level allowed by temperature */
+static int bts_cap;		/* level wanted by temperature */
 
 static int bts_read(int *temp)
 {
@@ -1009,11 +1008,11 @@ static int bts_read(int *temp)
 	return 0;
 }
 
-/* topaz levels: 0=max 2=5A 4=4A 7=3A 9=2.5A 11=1.5A(pump off) 13=0.8A */
+/* topaz levels: 4=4A 7=3A 9=2.5A 11=1.5A(pump off) 13=0.8A */
 static int bts_level(int temp)
 {
-	static const int lim[] = { 370, 385, 400, 415, 430, 460 };
-	static const int lvl[] = { 0, 2, 4, 7, 9, 11, 13 };
+	static const int lim[] = { 385, 400, 415, 430, 460 };
+	static const int lvl[] = { 0, 4, 7, 9, 11, 13 };
 	int i = 0;
 
 	while (i < ARRAY_SIZE(lim) && temp >= lim[i])
@@ -1045,7 +1044,10 @@ static int bts_apply(struct power_supply *psy, int req)
 	else if (bts_level(temp + 10) < bts_cap)
 		bts_cap = bts_level(temp + 10);	/* 1C hysteresis */
 
-	tgt = bts_req ? bts_cap : 0;
+	if (bts_req == 16 || bts_req == 17)
+		tgt = bts_req;		/* in-call noise limit, keep stock */
+	else
+		tgt = max(bts_req ? bts_cap : 0, clamp(bts_min, 0, 15));
 	if (tgt != v.intval) {
 		v.intval = tgt;
 		ret = psy->desc->set_property(psy,
@@ -1063,7 +1065,7 @@ static void bts_workfn(struct work_struct *work)
 	struct power_supply *psy = power_supply_get_by_name("battery");
 
 	if (psy) {
-		if (bts_smart && psy->desc->set_property)
+		if (psy->desc->set_property)
 			bts_apply(psy, -1);
 		power_supply_put(psy);
 	}
@@ -1082,9 +1084,12 @@ static void bts_fixup(struct power_supply *psy, enum power_supply_property psp,
 		    !bts_read(&temp))
 			val->intval = temp;
 	} else if (psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT) {
-		/* hide raw daemon writes from the charge pump policy */
-		if (batt && bts_smart && bts_req)
+		/* raw daemon write: hide it and correct it right away */
+		if (batt && val->intval != bts_set) {
 			val->intval = bts_set;
+			mod_delayed_work(system_power_efficient_wq,
+					 &bts_work, 0);
+		}
 	}
 }
 
@@ -1114,8 +1119,8 @@ int power_supply_set_property(struct power_supply *psy,
 	if (atomic_read(&psy->use_cnt) <= 0 || !psy->desc->set_property)
 		return -ENODEV;
 
-	if (bts_smart && psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT &&
-	    val->intval >= 0 && !strcmp(psy->desc->name, "battery") &&
+	if (psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT && val->intval >= 0 &&
+	    !strcmp(psy->desc->name, "battery") &&
 	    !bts_apply(psy, val->intval))
 		return 0;
 
