@@ -974,20 +974,118 @@ int power_supply_batinfo_ocv2cap(struct power_supply_battery_info *info,
 }
 EXPORT_SYMBOL_GPL(power_supply_batinfo_ocv2cap);
 
-static int bts_offset = -70; /* deci-C */
-module_param(bts_offset, int, 0644);
+/*
+ * topaz: battery NTC is dead.
+ * temp  : derived from the board skin NTC (quiet-therm-usr).
+ * speed : whenever the thermal daemon asks for any charge thermal_level,
+ *         the level is picked here from temperature instead.
+ *         No request (daemon disabled, distherm) means no limit.
+ */
+static int bts_trim;		/* deci-C, positive = throttle earlier */
+module_param(bts_trim, int, 0644);
+static bool bts_smart = true;
+module_param(bts_smart, bool, 0644);
 
-static void bts_fixup(struct power_supply *psy, union power_supply_propval *val)
+static DEFINE_MUTEX(bts_lock);
+static int bts_req;		/* level asked by userspace */
+static int bts_set;		/* level applied by us */
+static int bts_cap;		/* level allowed by temperature */
+
+static int bts_read(int *temp)
 {
 	struct thermal_zone_device *tz;
-	int mc;
+	int mc, dc, ret;
 
-	if (strcmp(psy->desc->name, "bms") && strcmp(psy->desc->name, "battery"))
-		return;
 	tz = thermal_zone_get_zone_by_name("quiet-therm-usr");
-	if (IS_ERR(tz) || thermal_zone_get_temp(tz, &mc))
-		return;
-	val->intval = mc / 100 + bts_offset;
+	if (IS_ERR(tz))
+		return PTR_ERR(tz);
+	ret = thermal_zone_get_temp(tz, &mc);
+	if (ret)
+		return ret;
+
+	dc = mc / 100;
+	/* board <= 55C is damped, above that 1:1 so stock JEITA still trips */
+	*temp = (dc <= 550 ? 250 + (dc - 250) * 6 / 10 : dc - 120) + bts_trim;
+	return 0;
+}
+
+/* topaz levels: 0=max 2=5A 4=4A 7=3A 9=2.5A 11=1.5A(pump off) 13=0.8A */
+static int bts_level(int temp)
+{
+	static const int lim[] = { 370, 385, 400, 415, 430, 460 };
+	static const int lvl[] = { 0, 2, 4, 7, 9, 11, 13 };
+	int i = 0;
+
+	while (i < ARRAY_SIZE(lim) && temp >= lim[i])
+		i++;
+	return lvl[i];
+}
+
+/* req >= 0: written through power_supply, req < 0: periodic check */
+static int bts_apply(struct power_supply *psy, int req)
+{
+	union power_supply_propval v;
+	int temp, tgt, ret;
+
+	mutex_lock(&bts_lock);
+	ret = psy->desc->get_property(psy,
+			POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT, &v);
+	if (!ret)
+		ret = bts_read(&temp);
+	if (ret)
+		goto out;
+
+	if (req >= 0)
+		bts_req = req;
+	else if (v.intval != bts_set)
+		bts_req = v.intval;	/* qcom-battery/thermal_level */
+
+	if (bts_level(temp) > bts_cap)
+		bts_cap = bts_level(temp);
+	else if (bts_level(temp + 10) < bts_cap)
+		bts_cap = bts_level(temp + 10);	/* 1C hysteresis */
+
+	tgt = bts_req ? bts_cap : 0;
+	if (tgt != v.intval) {
+		v.intval = tgt;
+		ret = psy->desc->set_property(psy,
+				POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT, &v);
+	}
+	if (!ret)
+		bts_set = tgt;
+out:
+	mutex_unlock(&bts_lock);
+	return ret;
+}
+
+static void bts_workfn(struct work_struct *work)
+{
+	struct power_supply *psy = power_supply_get_by_name("battery");
+
+	if (psy) {
+		if (bts_smart && psy->desc->set_property)
+			bts_apply(psy, -1);
+		power_supply_put(psy);
+	}
+	queue_delayed_work(system_power_efficient_wq, to_delayed_work(work), HZ);
+}
+static DECLARE_DELAYED_WORK(bts_work, bts_workfn);
+
+static void bts_fixup(struct power_supply *psy, enum power_supply_property psp,
+		      union power_supply_propval *val)
+{
+	bool batt = !strcmp(psy->desc->name, "battery");
+	int temp;
+
+	if (psp == POWER_SUPPLY_PROP_TEMP) {
+		if ((batt || !strcmp(psy->desc->name, "bms")) &&
+		    !bts_read(&temp))
+			val->intval = temp;
+	} else if (psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT) {
+		/* hide raw daemon writes from the charge pump policy */
+		if (batt && bts_smart && bts_req)
+			val->intval = bts_set;
+	}
 }
 
 int power_supply_get_property(struct power_supply *psy,
@@ -1003,8 +1101,8 @@ int power_supply_get_property(struct power_supply *psy,
 	}
 
 	ret = psy->desc->get_property(psy, psp, val);
-	if (!ret && psp == POWER_SUPPLY_PROP_TEMP)
-		bts_fixup(psy, val);
+	if (!ret)
+		bts_fixup(psy, psp, val);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(power_supply_get_property);
@@ -1015,6 +1113,11 @@ int power_supply_set_property(struct power_supply *psy,
 {
 	if (atomic_read(&psy->use_cnt) <= 0 || !psy->desc->set_property)
 		return -ENODEV;
+
+	if (bts_smart && psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT &&
+	    val->intval >= 0 && !strcmp(psy->desc->name, "battery") &&
+	    !bts_apply(psy, val->intval))
+		return 0;
 
 	return psy->desc->set_property(psy, psp, val);
 }
@@ -1405,12 +1508,14 @@ static int __init power_supply_class_init(void)
 
 	power_supply_class->dev_uevent = power_supply_uevent;
 	power_supply_init_attrs(&power_supply_dev_type);
+	queue_delayed_work(system_power_efficient_wq, &bts_work, 10 * HZ);
 
 	return 0;
 }
 
 static void __exit power_supply_class_exit(void)
 {
+	cancel_delayed_work_sync(&bts_work);
 	class_destroy(power_supply_class);
 }
 
