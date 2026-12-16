@@ -976,10 +976,12 @@ EXPORT_SYMBOL_GPL(power_supply_batinfo_ocv2cap);
 
 static int bts_min = 3;
 module_param(bts_min, int, 0644);
-static int bts_heat;
+static int bts_heat = 1;
 module_param(bts_heat, int, 0644);
 static int bts_trim;
 module_param(bts_trim, int, 0644);
+static int bts_dtemp = -1000;
+module_param(bts_dtemp, int, 0644);
 
 static DEFINE_MUTEX(bts_lock);
 static int bts_usr = -1;
@@ -1015,6 +1017,22 @@ static int bts_level(int temp)
 	while (i < ARRAY_SIZE(lim) && temp >= lim[i])
 		i++;
 	return lvl[i];
+}
+
+static bool bts_psy(struct power_supply *psy)
+{
+	return !strcmp(psy->desc->name, "battery") ||
+	       !strcmp(psy->desc->name, "bms");
+}
+
+static bool bts_daemon(void)
+{
+	char comm[TASK_COMM_LEN];
+
+	if (!in_task() || (current->flags & PF_KTHREAD))
+		return false;
+	get_task_comm(comm, current->group_leader);
+	return !strncmp(comm, "mi_thermal", 10) || !strncmp(comm, "thermal", 7);
 }
 
 static bool bts_is_hal(void)
@@ -1104,9 +1122,12 @@ static void bts_fixup(struct power_supply *psy, enum power_supply_property psp,
 	int temp;
 
 	if (psp == POWER_SUPPLY_PROP_TEMP) {
-		if ((batt || !strcmp(psy->desc->name, "bms")) &&
-		    !bts_read(&temp))
-			val->intval = temp;
+		if (bts_psy(psy) && !bts_read(&temp)) {
+			if (!bts_daemon())
+				val->intval = temp;
+			else if (bts_dtemp > -1000)
+				val->intval = bts_dtemp;
+		}
 	} else if (psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT) {
 		if (batt && val->intval != bts_set) {
 			val->intval = bts_set;
