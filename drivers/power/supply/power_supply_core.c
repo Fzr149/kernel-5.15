@@ -976,7 +976,7 @@ EXPORT_SYMBOL_GPL(power_supply_batinfo_ocv2cap);
 
 static int bts_min = 3;
 module_param(bts_min, int, 0644);
-static int bts_heat = 1;
+static int bts_heat;
 module_param(bts_heat, int, 0644);
 static int bts_trim;
 module_param(bts_trim, int, 0644);
@@ -990,6 +990,7 @@ static int bts_call;
 static bool bts_act;
 static int bts_set;
 static int bts_cap;
+static unsigned long bts_seen;
 
 static int bts_read(int *temp)
 {
@@ -1023,6 +1024,13 @@ static bool bts_psy(struct power_supply *psy)
 {
 	return !strcmp(psy->desc->name, "battery") ||
 	       !strcmp(psy->desc->name, "bms");
+}
+
+static bool bts_alive(void)
+{
+	unsigned long t = READ_ONCE(bts_seen);
+
+	return t && time_before(jiffies, t + 600 * HZ);
 }
 
 static bool bts_daemon(void)
@@ -1088,7 +1096,7 @@ static int bts_apply(struct power_supply *psy, int req, bool hal)
 		bts_cap = bts_level(temp + 10);
 
 	tgt = max(bts_usr >= 0 ? bts_usr : clamp(bts_min, 0, 15),
-		  bts_act || bts_heat ? bts_cap : 0);
+		  bts_act || bts_heat || bts_alive() ? bts_cap : 0);
 	tgt = max(tgt, max(bts_hal, bts_call));
 	if (tgt != v.intval) {
 		v.intval = tgt;
@@ -1123,10 +1131,13 @@ static void bts_fixup(struct power_supply *psy, enum power_supply_property psp,
 
 	if (psp == POWER_SUPPLY_PROP_TEMP) {
 		if (bts_psy(psy) && !bts_read(&temp)) {
-			if (!bts_daemon())
+			if (!bts_daemon()) {
 				val->intval = temp;
-			else if (bts_dtemp > -1000)
-				val->intval = bts_dtemp;
+			} else {
+				WRITE_ONCE(bts_seen, jiffies);
+				if (bts_dtemp > -1000)
+					val->intval = bts_dtemp;
+			}
 		}
 	} else if (psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT) {
 		if (batt && val->intval != bts_set) {
