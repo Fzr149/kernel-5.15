@@ -974,17 +974,196 @@ int power_supply_batinfo_ocv2cap(struct power_supply_battery_info *info,
 }
 EXPORT_SYMBOL_GPL(power_supply_batinfo_ocv2cap);
 
+static int bts_min = 3;
+module_param(bts_min, int, 0644);
+static int bts_heat;
+module_param(bts_heat, int, 0644);
+static int bts_trim;
+module_param(bts_trim, int, 0644);
+static int bts_dtemp = -1000;
+module_param(bts_dtemp, int, 0644);
+
+static DEFINE_MUTEX(bts_lock);
+static int bts_usr = -1;
+static int bts_hal;
+static int bts_call;
+static bool bts_act;
+static int bts_set;
+static int bts_cap;
+static unsigned long bts_seen;
+
+static int bts_read(int *temp)
+{
+	struct thermal_zone_device *tz;
+	int mc, dc, ret;
+
+	tz = thermal_zone_get_zone_by_name("quiet-therm-usr");
+	if (IS_ERR(tz))
+		return PTR_ERR(tz);
+	ret = thermal_zone_get_temp(tz, &mc);
+	if (ret)
+		return ret;
+
+	dc = mc / 100;
+	*temp = (dc <= 550 ? 250 + (dc - 250) * 6 / 10 : dc - 120) + bts_trim;
+	return 0;
+}
+
+static int bts_level(int temp)
+{
+	static const int lim[] = { 380, 390, 400, 410, 420, 430, 460 };
+	static const int lvl[] = { 0, 4, 5, 6, 7, 9, 11, 13 };
+	int i = 0;
+
+	while (i < ARRAY_SIZE(lim) && temp >= lim[i])
+		i++;
+	return lvl[i];
+}
+
+static bool bts_psy(struct power_supply *psy)
+{
+	return !strcmp(psy->desc->name, "battery") ||
+	       !strcmp(psy->desc->name, "bms");
+}
+
+static bool bts_alive(void)
+{
+	unsigned long t = READ_ONCE(bts_seen);
+
+	return t && time_before(jiffies, t + 600 * HZ);
+}
+
+static bool bts_daemon(void)
+{
+	char comm[TASK_COMM_LEN];
+
+	if (!in_task() || (current->flags & PF_KTHREAD))
+		return false;
+	get_task_comm(comm, current->group_leader);
+	return !strncmp(comm, "mi_thermal", 10) || !strncmp(comm, "thermal", 7);
+}
+
+static bool bts_is_hal(void)
+{
+	char comm[TASK_COMM_LEN];
+
+	get_task_comm(comm, current->group_leader);
+	return !strncmp(comm, "vendor.oplus", 12);
+}
+
+static void bts_note(int w, bool hal)
+{
+	if (w < 0 || w > 18)
+		return;
+
+	if (hal) {
+		bts_hal = w >= 14 ? w : 0;
+		return;
+	}
+
+	bts_call = (w == 16 || w == 17) ? w : 0;
+	if (w >= 2 && w < 10)
+		bts_usr = w;
+	else if (w < 2)
+		bts_usr = -1;
+	if (w == 0)
+		bts_act = false;
+	else if (w >= 10 && !bts_call)
+		bts_act = true;
+}
+
+static int bts_apply(struct power_supply *psy, int req, bool hal)
+{
+	union power_supply_propval v;
+	int temp, tgt, ret;
+
+	mutex_lock(&bts_lock);
+	ret = psy->desc->get_property(psy,
+			POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT, &v);
+	if (!ret)
+		ret = bts_read(&temp);
+	if (ret)
+		goto out;
+
+	if (req >= 0)
+		bts_note(req, hal);
+	else if (v.intval != bts_set)
+		bts_note(v.intval, false);
+
+	if (bts_level(temp) > bts_cap)
+		bts_cap = bts_level(temp);
+	else if (bts_level(temp + 10) < bts_cap)
+		bts_cap = bts_level(temp + 10);
+
+	tgt = max(bts_usr >= 0 ? bts_usr : clamp(bts_min, 0, 15),
+		  bts_act || bts_heat || bts_alive() ? bts_cap : 0);
+	tgt = max(tgt, max(bts_hal, bts_call));
+	if (tgt != v.intval) {
+		v.intval = tgt;
+		ret = psy->desc->set_property(psy,
+				POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT, &v);
+	}
+	if (!ret)
+		bts_set = tgt;
+out:
+	mutex_unlock(&bts_lock);
+	return ret;
+}
+
+static void bts_workfn(struct work_struct *work)
+{
+	struct power_supply *psy = power_supply_get_by_name("battery");
+
+	if (psy) {
+		if (psy->desc->set_property)
+			bts_apply(psy, -1, false);
+		power_supply_put(psy);
+	}
+	queue_delayed_work(system_power_efficient_wq, to_delayed_work(work), HZ);
+}
+static DECLARE_DELAYED_WORK(bts_work, bts_workfn);
+
+static void bts_fixup(struct power_supply *psy, enum power_supply_property psp,
+		      union power_supply_propval *val)
+{
+	bool batt = !strcmp(psy->desc->name, "battery");
+	int temp;
+
+	if (psp == POWER_SUPPLY_PROP_TEMP) {
+		if (bts_psy(psy) && !bts_read(&temp)) {
+			if (!bts_daemon()) {
+				val->intval = temp;
+			} else {
+				WRITE_ONCE(bts_seen, jiffies);
+				if (bts_dtemp > -1000)
+					val->intval = bts_dtemp;
+			}
+		}
+	} else if (psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT) {
+		if (batt && val->intval != bts_set) {
+			val->intval = bts_set;
+			mod_delayed_work(system_power_efficient_wq,
+					 &bts_work, 0);
+		}
+	}
+}
+
 int power_supply_get_property(struct power_supply *psy,
 			    enum power_supply_property psp,
 			    union power_supply_propval *val)
 {
+	int ret;
+
 	if (atomic_read(&psy->use_cnt) <= 0) {
 		if (!psy->initialized)
 			return -EAGAIN;
 		return -ENODEV;
 	}
 
-	return psy->desc->get_property(psy, psp, val);
+	ret = psy->desc->get_property(psy, psp, val);
+	if (!ret)
+		bts_fixup(psy, psp, val);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(power_supply_get_property);
 
@@ -994,6 +1173,12 @@ int power_supply_set_property(struct power_supply *psy,
 {
 	if (atomic_read(&psy->use_cnt) <= 0 || !psy->desc->set_property)
 		return -ENODEV;
+
+	if (psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT &&
+	    val->intval >= 0 && val->intval <= 18 &&
+	    !strcmp(psy->desc->name, "battery") &&
+	    !bts_apply(psy, val->intval, bts_is_hal()))
+		return 0;
 
 	return psy->desc->set_property(psy, psp, val);
 }
@@ -1384,12 +1569,14 @@ static int __init power_supply_class_init(void)
 
 	power_supply_class->dev_uevent = power_supply_uevent;
 	power_supply_init_attrs(&power_supply_dev_type);
+	queue_delayed_work(system_power_efficient_wq, &bts_work, 10 * HZ);
 
 	return 0;
 }
 
 static void __exit power_supply_class_exit(void)
 {
+	cancel_delayed_work_sync(&bts_work);
 	class_destroy(power_supply_class);
 }
 
